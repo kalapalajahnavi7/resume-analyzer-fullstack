@@ -17,6 +17,7 @@ export default function App() {
   const [history, setHistory] = useState([]);
   const [analyzeError, setAnalyzeError] = useState("");
   const [analyzing, setAnalyzing] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   async function loadProfileAndHistory(activeToken) {
     try {
@@ -58,6 +59,7 @@ export default function App() {
     setUser(null);
     setHistory([]);
     setResult(null);
+    setCopied(false);
   }
 
   async function handleAuthSubmit(e) {
@@ -90,6 +92,7 @@ export default function App() {
   async function handleAnalyze(e) {
     e.preventDefault();
     setAnalyzeError("");
+    setCopied(false);
 
     if (!file) {
       setAnalyzeError("Please select a PDF resume.");
@@ -126,6 +129,27 @@ export default function App() {
       setAnalyzeError("Upload failed. Check backend logs.");
     } finally {
       setAnalyzing(false);
+    }
+  }
+
+  async function handleCopyReport() {
+    if (!result) return;
+    const matched = result.matchedKeywords?.join(", ") || "None";
+    const missing = result.missingKeywords?.join(", ") || "None";
+    const report = [
+      `Resume Analyzer Report`,
+      `File: ${result.filename}`,
+      `Score: ${result.score}%`,
+      `Matched: ${matched}`,
+      `Missing: ${missing}`,
+    ].join("\n");
+
+    try {
+      await navigator.clipboard.writeText(report);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setAnalyzeError("Could not copy to clipboard.");
     }
   }
 
@@ -180,6 +204,15 @@ export default function App() {
     );
   }
 
+  const chipStyle = (bg, border) => ({
+    display: "inline-block",
+    padding: "4px 10px",
+    borderRadius: 999,
+    fontSize: 12,
+    background: bg,
+    border: `1px solid ${border}`,
+  });
+
   return (
     <div style={{ maxWidth: 820, margin: "32px auto", fontFamily: "sans-serif" }}>
       <header
@@ -226,16 +259,43 @@ export default function App() {
 
       {result && (
         <section style={{ marginTop: 24, padding: 16, border: "1px solid #ccc" }}>
-          <h3>Score: {result.score}%</h3>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <h3 style={{ margin: 0 }}>Score: {result.score}%</h3>
+            <button type="button" onClick={handleCopyReport}>
+              {copied ? "Copied!" : "Copy Report"}
+            </button>
+          </div>
           <p>File: {result.filename}</p>
-          <p>
-            <strong>Matched:</strong>{" "}
-            {result.matchedKeywords?.slice(0, 12).join(", ") || "None"}
-          </p>
-          <p>
-            <strong>Missing:</strong>{" "}
-            {result.missingKeywords?.slice(0, 12).join(", ") || "None"}
-          </p>
+
+          <div style={{ marginTop: 10 }}>
+            <strong>Matched:</strong>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+              {(result.matchedKeywords || []).length === 0 ? (
+                <span>None</span>
+              ) : (
+                result.matchedKeywords.slice(0, 12).map((kw) => (
+                  <span key={kw} style={chipStyle("#e8f5e9", "#66bb6a")}>
+                    {kw}
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div style={{ marginTop: 12 }}>
+            <strong>Missing:</strong>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+              {(result.missingKeywords || []).length === 0 ? (
+                <span>None</span>
+              ) : (
+                result.missingKeywords.slice(0, 12).map((kw) => (
+                  <span key={kw} style={chipStyle("#ffebee", "#ef5350")}>
+                    {kw}
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
         </section>
       )}
 
