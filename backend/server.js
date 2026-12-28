@@ -1,100 +1,174 @@
-const express = require('express');
-const cors = require('cors');
-const multer = require('multer');
-const pdfParse = require('pdf-parse');
-const natural = require('natural');
-const db = require('./db');
-require('dotenv').config();
+require("dotenv").config();
+const express = require("express");
+const cors = require("cors");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
+const multer = require("multer");
+const pdfParse = require("pdf-parse");
+const natural = require("natural");
+const pool = require("./db");
+const authRoutes = require("./routes/auth");
+const { requireAuth } = require("./middleware/auth");
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+const PORT = process.env.PORT || 5000;
 
-const upload = multer({ storage: multer.memoryStorage() });
-const STOPWORDS = new Set([
-  'and', 'the', 'is', 'in', 'at', 'of', 'a', 'an', 'to', 'for', 'with',
-  'on', 'as', 'by', 'this', 'that', 'will', 'are', 'have', 'from', 'your',
-  'work', 'team', 'experience'
-]);
+app.use(helmet());
+app.use(
+  cors({
+    origin: process.env.CLIENT_ORIGIN || "http://localhost:5173",
+  })
+);
+app.use(express.json({ limit: "1mb" }));
 
-const tokenize = (text) =>
-  text
-    .toLowerCase()
-    .replace(/[^a-z0-9\s\+\#]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length > 2 && !STOPWORDS.has(w));
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 100,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use("/api", apiLimiter);
 
-function scoreMatch(resumeText, jdText) {
-  const tfidf = new natural.TfIdf();
-  const r = tokenize(resumeText).join(' ');
-  const j = tokenize(jdText).join(' ');
-  tfidf.addDocument(r);
-  tfidf.addDocument(j);
-  const terms = new Set([...r.split(' '), ...j.split(' ')]);
-  let dot = 0;
-  let magR = 0;
-  let magJ = 0;
-  for (const t of terms) {
-    if (!t) continue;
-    const vR = tfidf.tfidf(t, 0);
-    const vJ = tfidf.tfidf(t, 1);
-    dot += vR * vJ;
-    magR += vR * vR;
-    magJ += vJ * vJ;
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === "application/pdf") {
+      cb(null, true);
+    } else {
+      cb(new Error("Only PDF resumes are allowed"));
+    }
+  },
+});
+
+app.get("/api/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    return res.json({ ok: true, db: "connected" });
+  } catch (err) {
+    console.error("Health check error:", err);
+    return res.status(500).json({ ok: false, db: "disconnected" });
   }
-  const sim = magR && magJ ? dot / (Math.sqrt(magR) * Math.sqrt(magJ)) : 0;
-  return Math.min(Math.round(sim * 100 * 1.4), 100);
+});
+
+app.use("/api/auth", authRoutes);
+
+function extractKeywords(text) {
+  const tokenizer = new natural.WordTokenizer();
+  const tokens = tokenizer
+    .tokenize((text || "").toLowerCase())
+    .filter((w) => w.length > 2 && !/^\d+$/.test(w));
+  return [...new Set(tokens)];
 }
 
-app.get('/api/health', async (_, res) => {
-  try {
-    await db.query('SELECT 1');
-    res.json({ ok: true, db: 'connected' });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
-  }
-});
+function computeScore(resumeText, jdText) {
+  const tfidf = new natural.TfIdf();
+  tfidf.addDocument(resumeText || "");
+  tfidf.addDocument(jdText || "");
 
-app.post('/api/analyze', upload.single('resume'), async (req, res) => {
+  const jdKeywords = extractKeywords(jdText).slice(0, 30);
+  const resumeLower = (resumeText || "").toLowerCase();
+
+  const matchedKeywords = jdKeywords.filter((k) => resumeLower.includes(k));
+  const missingKeywords = jdKeywords.filter((k) => !resumeLower.includes(k));
+
+  const score =
+    jdKeywords.length === 0
+      ? 0
+      : Math.round((matchedKeywords.length / jdKeywords.length) * 100);
+
+  return { score, matchedKeywords, missingKeywords };
+}
+
+app.post("/api/analyze", requireAuth, upload.single("resume"), async (req, res) => {
+  const conn = await pool.getConnection();
+  let creditDeducted = false;
+
   try {
-    const jd = req.body.job_description || '';
-    if (!req.file || !jd.trim()) {
-      return res.status(400).json({ error: 'PDF and JD required' });
+    if (!req.file) {
+      return res.status(400).json({ error: "Resume PDF is required" });
+    }
+    const jobDescription = (req.body.jobDescription || "").trim();
+    if (!jobDescription) {
+      return res.status(400).json({ error: "Job description is required" });
     }
 
-    const { text } = await pdfParse(req.file.buffer);
-    const score = scoreMatch(text || '', jd);
-    const jdSet = new Set(tokenize(jd));
-    const resSet = new Set(tokenize(text || ''));
-    const matched = [...jdSet].filter((w) => resSet.has(w)).sort();
-    const missing = [...jdSet].filter((w) => !resSet.has(w)).sort();
+    await conn.beginTransaction();
 
-    await db.query(
-      'INSERT INTO analyses (filename, score, matched_keywords, missing_keywords) VALUES (?, ?, ?, ?)',
-      [req.file.originalname, score, matched.join(','), missing.join(',')]
+    const [debit] = await conn.query(
+      "UPDATE users SET credits = credits - 1 WHERE id = ? AND credits > 0",
+      [req.user.id]
+    );
+    if (debit.affectedRows === 0) {
+      await conn.rollback();
+      return res.status(402).json({ error: "No credits left. Buy a credit pack." });
+    }
+    creditDeducted = true;
+
+    const parsed = await pdfParse(req.file.buffer);
+    const resumeText = parsed.text || "";
+    const { score, matchedKeywords, missingKeywords } = computeScore(
+      resumeText,
+      jobDescription
     );
 
-    res.json({
+    const [insertRes] = await conn.query(
+      "INSERT INTO analyses (user_id, filename, score, missing_keywords) VALUES (?, ?, ?, ?)",
+      [
+        req.user.id,
+        req.file.originalname,
+        score,
+        JSON.stringify(missingKeywords),
+      ]
+    );
+
+    await conn.query(
+      "INSERT INTO credit_transactions (user_id, delta, reason, reference_id) VALUES (?, -1, 'resume_analysis', ?)",
+      [req.user.id, String(insertRes.insertId)]
+    );
+
+    const [userRows] = await conn.query(
+      "SELECT credits FROM users WHERE id = ?",
+      [req.user.id]
+    );
+
+    await conn.commit();
+
+    return res.json({
+      id: insertRes.insertId,
       filename: req.file.originalname,
       score,
-      matched_keywords: matched,
-      missing_keywords: missing
+      matchedKeywords,
+      missingKeywords,
+      remainingCredits: userRows[0]?.credits ?? 0,
     });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+  } catch (err) {
+    await conn.rollback();
+    if (creditDeducted) {
+      await pool
+        .query("UPDATE users SET credits = credits + 1 WHERE id = ?", [req.user.id])
+        .catch(() => {});
+    }
+    console.error("Analyze error:", err);
+    return res.status(500).json({ error: err.message || "Analysis failed" });
+  } finally {
+    conn.release();
   }
 });
 
-app.get('/api/history', async (_, res) => {
+app.get("/api/history", requireAuth, async (req, res) => {
   try {
-    const [rows] = await db.query(
-      'SELECT id, filename, score, created_at FROM analyses ORDER BY created_at DESC LIMIT 10'
+    const [rows] = await pool.query(
+      "SELECT id, filename, score, missing_keywords, created_at FROM analyses WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+      [req.user.id]
     );
-    res.json(rows);
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    return res.json({ history: rows });
+  } catch (err) {
+    console.error("History error:", err);
+    return res.status(500).json({ error: "Failed to fetch history" });
   }
 });
 
-const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`http://localhost:${PORT}`));
+app.listen(PORT, () => {
+  console.log(`http://localhost:${PORT}`);
+});
